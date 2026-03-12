@@ -8,6 +8,14 @@ import av
 import numpy as np
 
 logger = logging.getLogger(__name__)
+AVError = getattr(av, "AVError", av.FFmpegError)
+
+
+def _next_frame(gen):
+    try:
+        return True, next(gen)
+    except StopIteration:
+        return False, None
 
 
 async def read_stream_frames(
@@ -29,7 +37,7 @@ async def read_stream_frames(
         """Blocking generator that opens the stream and yields numpy frames."""
         try:
             container = av.open(stream_url, options={"rtsp_transport": "tcp"}, timeout=10)
-        except av.AVError:
+        except AVError:
             logger.exception("Failed to open stream: %s", stream_url)
             return
 
@@ -45,7 +53,7 @@ async def read_stream_frames(
                 yielded += 1
                 if yielded >= max_frames:
                     break
-        except av.AVError:
+        except AVError:
             logger.warning("Stream read error: %s", stream_url)
         finally:
             container.close()
@@ -53,8 +61,7 @@ async def read_stream_frames(
     # Run the blocking generator in a thread and bridge to async
     gen = _open_and_read()
     while True:
-        try:
-            frame = await loop.run_in_executor(None, next, gen)
-            yield frame
-        except StopIteration:
+        has_frame, frame = await loop.run_in_executor(None, _next_frame, gen)
+        if not has_frame:
             break
+        yield frame

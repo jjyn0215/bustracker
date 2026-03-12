@@ -18,7 +18,7 @@ apscheduler
 
 # Computer Vision / ML
 ultralytics
-onnxruntime-directml
+onnxruntime
 opencv-python-headless
 numpy
 

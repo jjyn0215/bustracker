@@ -1,10 +1,11 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
     # Application
     app_name: str = "BusTracker API"
-    debug: bool = False
+    debug: bool = Field(default=False, alias="APP_DEBUG")
 
     # Database
     database_url: str = "postgresql+asyncpg://bustracker:bustracker@localhost:5432/bustracker"
@@ -14,7 +15,7 @@ class Settings(BaseSettings):
 
     # UTIC API
     utic_api_key: str = ""
-    utic_base_url: str = "https://openapi.its.go.kr:9443"
+    utic_base_url: str = "http://www.utic.go.kr"
 
     # ITS (국가교통정보센터) API
     its_api_key: str = ""

@@ -23,7 +23,7 @@ def _get_session() -> ort.InferenceSession:
                 f"YOLO ONNX model not found at {model_path}. "
                 "Export with: yolo export model=yolov8n.pt format=onnx"
             )
-        providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+        providers = ["CPUExecutionProvider"]
         _session = ort.InferenceSession(str(model_path), providers=providers)
         actual = _session.get_providers()
         logger.info("ONNX Runtime providers: %s", actual)
