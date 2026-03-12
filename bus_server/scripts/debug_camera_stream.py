@@ -172,7 +172,7 @@ def prompt_for_camera(cameras: list[MappedCamera]) -> MappedCamera:
 def _overlay_frame(frame, camera: MappedCamera) -> None:
     cv2.putText(
         frame,
-        f"{camera.route_name} seq={camera.sequence_order} cam={camera.camera_id} src={camera.source}",
+        f"route={camera.route_id} seq={camera.sequence_order} cam={camera.camera_id} src={camera.source}",
         (16, 28),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.7,
@@ -182,7 +182,7 @@ def _overlay_frame(frame, camera: MappedCamera) -> None:
     )
     cv2.putText(
         frame,
-        f"{camera.camera_name}  q/ESC=quit  s=save frame",
+        f"ext={camera.external_id}  q/ESC=quit  s=save frame",
         (16, 58),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
@@ -201,8 +201,8 @@ def _save_frame(frame, camera: MappedCamera) -> Path:
     return path
 
 
-def _encode_jpeg(frame) -> bytes:
-    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+def _encode_jpeg(frame, *, quality: int) -> bytes:
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
         raise RuntimeError("Failed to encode frame as JPEG.")
     return encoded.tobytes()
@@ -304,11 +304,14 @@ def _make_mjpeg_handler(frame_buffer: _FrameBuffer, camera: MappedCamera):
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
   <style>
-    body {{ margin: 0; background: #111; color: #f5f5f5; font-family: sans-serif; }}
-    header {{ padding: 12px 16px; background: #1b1b1b; position: sticky; top: 0; }}
-    img {{ display: block; width: 100%; height: auto; background: #000; }}
+    html, body {{ margin: 0; height: 100%; background: #111; color: #f5f5f5; font-family: sans-serif; }}
+    body {{ display: flex; flex-direction: column; }}
+    header {{ padding: 10px 14px; background: #1b1b1b; flex: 0 0 auto; }}
+    .viewer {{ flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }}
+    img {{ display: block; width: 100%; height: 100%; object-fit: contain; }}
     small {{ color: #bbb; }}
   </style>
 </head>
@@ -317,7 +320,9 @@ def _make_mjpeg_handler(frame_buffer: _FrameBuffer, camera: MappedCamera):
     <div>{title}</div>
     <small>{name}</small>
   </header>
-  <img src="/stream.mjpg" alt="camera stream">
+  <div class="viewer">
+    <img src="/stream.mjpg" alt="camera stream">
+  </div>
 </body>
 </html>
 """.encode("utf-8")
@@ -375,6 +380,8 @@ async def display_stream_as_mjpeg(
     reconnect_delay: float,
     host: str,
     port: int,
+    jpeg_quality: int,
+    max_fps: float,
 ) -> None:
     if not camera.stream_url:
         raise RuntimeError("Selected camera has no stream_url.")
@@ -392,10 +399,12 @@ async def display_stream_as_mjpeg(
 
     print(f"MJPEG viewer ready: http://{host}:{port}")
     print("Open that URL in a browser. Press Ctrl+C to stop.")
+    min_interval = (1.0 / max_fps) if max_fps > 0 else 0.0
 
     try:
         while True:
             received_frame = False
+            last_push = 0.0
             try:
                 async for frame in read_stream_frames(
                     camera.stream_url,
@@ -403,9 +412,13 @@ async def display_stream_as_mjpeg(
                     max_frames=1_000_000,
                 ):
                     received_frame = True
+                    now = time.perf_counter()
+                    if min_interval and now - last_push < min_interval:
+                        continue
                     display = frame.copy()
                     _overlay_frame(display, camera)
-                    frame_buffer.update(_encode_jpeg(display))
+                    frame_buffer.update(_encode_jpeg(display, quality=jpeg_quality))
+                    last_push = now
             except Exception as exc:
                 print(f"Stream error: {exc}")
 
@@ -434,6 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1", help="Host for MJPEG mode. Default: 127.0.0.1")
     parser.add_argument("--port", type=int, default=8765, help="Port for MJPEG mode. Default: 8765")
+    parser.add_argument("--mjpeg-quality", type=int, default=75, help="JPEG quality for MJPEG mode. Default: 75")
+    parser.add_argument("--mjpeg-max-fps", type=float, default=8.0, help="Max FPS for MJPEG mode. Default: 8")
     parser.add_argument("--skip-frames", type=int, default=0, help="Process every N-th frame while viewing.")
     parser.add_argument("--reconnect-delay", type=float, default=1.0, help="Delay before reconnect after stream end.")
     return parser
@@ -482,6 +497,8 @@ async def async_main(args: argparse.Namespace) -> int:
             reconnect_delay=args.reconnect_delay,
             host=args.host,
             port=args.port,
+            jpeg_quality=args.mjpeg_quality,
+            max_fps=args.mjpeg_max_fps,
         )
         return 0
 
@@ -502,6 +519,8 @@ async def async_main(args: argparse.Namespace) -> int:
             reconnect_delay=args.reconnect_delay,
             host=args.host,
             port=args.port,
+            jpeg_quality=args.mjpeg_quality,
+            max_fps=args.mjpeg_max_fps,
         )
     return 0
 
