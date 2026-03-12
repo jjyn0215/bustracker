@@ -161,16 +161,19 @@ async def _poll_snapshot_cameras():
 
     for cam_state in cameras:
         try:
+            # Both ITS and UTIC cameras use HLS streams.
+            # In snapshot mode, grab a single frame from HLS for detection.
+            if cam_state.stream_url:
+                async for frame in read_stream_frames(cam_state.stream_url, skip_frames=0, max_frames=1):
+                    detections = detect_buses(frame)
+                    if detections:
+                        await _handle_detection(cam_state.camera_id, detections)
+                continue
+
+            # Fallback: try legacy JPEG snapshot fetch
             data = await _fetch_snapshot(cam_state)
             if not data:
                 continue
-
-            # ITS returns stream URL bytes, UTIC returns actual JPEG
-            if cam_state.source == "its":
-                # ITS returned a stream URL — skip snapshot detection, just log
-                logger.debug("ITS camera %d returned stream URL, skipping snapshot", cam_state.camera_id)
-                continue
-
             detections = detect_buses_from_jpeg(data)
             if detections:
                 await _handle_detection(cam_state.camera_id, detections)

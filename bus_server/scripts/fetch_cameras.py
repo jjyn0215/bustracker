@@ -10,7 +10,10 @@ import asyncio
 import json
 import logging
 import math
+import os
+import re
 import sys
+from html.parser import HTMLParser
 
 import httpx
 from sqlalchemy import select
@@ -27,9 +30,9 @@ logger = logging.getLogger(__name__)
 # 아산~천안 지역 bounding box (조회 범위)
 BBOX = {
     "minX": "126.95",
-    "maxX": "127.15",
+    "maxX": "127.25",
     "minY": "36.70",
-    "maxY": "36.85",
+    "maxY": "36.87",
 }
 
 
@@ -101,6 +104,54 @@ def _project_on_polyline(lat: float, lon: float, waypoints: list[list[float]]) -
     return best_cum
 
 
+def _camera_preference(camera: dict) -> tuple[int, int]:
+    """Return a sortable preference key for overlapping cameras."""
+    return (
+        1 if camera.get("stream_url") else 0,
+        1 if camera.get("source") == "its" else 0,
+    )
+
+
+def _dedupe_nearby_cameras(
+    nearby: list[dict],
+    *,
+    dedupe_radius_m: float = 5.0,
+) -> list[dict]:
+    """Collapse overlapping cameras and keep the most useful source.
+
+    UTIC and ITS sometimes publish the same physical camera under different IDs.
+    When that happens, prefer a camera with a stream URL, then prefer ITS.
+    """
+    if not nearby:
+        return []
+
+    kept: list[dict] = []
+    for candidate in sorted(nearby, key=lambda item: item["cum_dist"]):
+        duplicate_idx = None
+        for idx, existing in enumerate(kept):
+            if abs(candidate["cum_dist"] - existing["cum_dist"]) > dedupe_radius_m:
+                continue
+            gap = _haversine(
+                candidate["latitude"],
+                candidate["longitude"],
+                existing["latitude"],
+                existing["longitude"],
+            )
+            if gap <= dedupe_radius_m:
+                duplicate_idx = idx
+                break
+
+        if duplicate_idx is None:
+            kept.append(candidate)
+            continue
+
+        if _camera_preference(candidate) > _camera_preference(kept[duplicate_idx]):
+            kept[duplicate_idx] = candidate
+
+    kept.sort(key=lambda item: item["cum_dist"])
+    return kept
+
+
 # ---------------------------------------------------------------------------
 # CCTV API 호출
 # ---------------------------------------------------------------------------
@@ -127,13 +178,20 @@ async def fetch_its_cameras() -> list[dict]:
     items = data.get("response", {}).get("data", [])
     cameras = []
     for item in items:
+        # ITS API returns lowercase field names: coordx, coordy, cctvname, cctvurl
+        lat = float(item.get("coordy") or item.get("coordY") or 0)
+        lon = float(item.get("coordx") or item.get("coordX") or 0)
+        name = item.get("cctvname") or item.get("cctvName") or ""
+        ext_id = item.get("cctvId") or item.get("roadsectionid") or ""
+        if not ext_id:
+            ext_id = f"its_{lat}_{lon}"
         cameras.append({
-            "external_id": str(item.get("cctvId", "")),
+            "external_id": str(ext_id),
             "source": "its",
-            "name": item.get("cctvName", ""),
-            "latitude": float(item.get("coordY", 0)),
-            "longitude": float(item.get("coordX", 0)),
-            "road_name": item.get("cctvName", ""),
+            "name": name,
+            "latitude": lat,
+            "longitude": lon,
+            "road_name": name,
             "stream_url": item.get("cctvurl"),
             "snapshot_url": None,
         })
@@ -142,56 +200,189 @@ async def fetch_its_cameras() -> list[dict]:
 
 
 async def fetch_utic_cameras() -> list[dict]:
-    """Fetch cameras from UTIC API."""
-    if not settings.utic_api_key:
-        logger.warning("UTIC API key not set — skipping")
+    """Parse UTIC camera data from the local HTML file (OpenDataCCTV.html).
+
+    UTIC provides camera lists as an HTML table rather than a JSON API.
+    The file contains columns: RN, CCTVID, CCTVNAME, CENTERNAME, XCOORD, YCOORD.
+    We filter cameras within the BBOX and return them.
+    """
+    html_path = os.path.join(os.path.dirname(__file__), "..", "OpenDataCCTV.html")
+    if not os.path.exists(html_path):
+        logger.warning("UTIC HTML file not found at %s — skipping", html_path)
         return []
 
-    url = f"{settings.utic_base_url}/openapi/cctvInfo"
-    params = {
-        "key": settings.utic_api_key,
-        "type": "ex",
-        "cctvType": "1",
-        "getType": "json",
-        **BBOX,
-    }
+    class _TableParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows: list[list[str]] = []
+            self.current_row: list[str] = []
+            self.in_td = False
+            self.in_p = False
+            self.cell_text = ""
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        data = resp.json()
+        def handle_starttag(self, tag, attrs):
+            if tag == "tr":
+                self.current_row = []
+            elif tag == "td":
+                self.in_td = True
+                self.cell_text = ""
+            elif tag == "p" and self.in_td:
+                self.in_p = True
 
-    items = data.get("response", {}).get("data", [])
+        def handle_endtag(self, tag):
+            if tag == "td":
+                self.current_row.append(self.cell_text.strip())
+                self.in_td = False
+                self.in_p = False
+            elif tag == "tr":
+                if len(self.current_row) >= 6:
+                    self.rows.append(self.current_row[:6])
+
+        def handle_data(self, data):
+            if self.in_p and self.in_td:
+                self.cell_text += data
+
+    parser = _TableParser()
+    with open(html_path, "r", encoding="utf-8") as f:
+        parser.feed(f.read())
+
+    min_x, max_x = float(BBOX["minX"]), float(BBOX["maxX"])
+    min_y, max_y = float(BBOX["minY"]), float(BBOX["maxY"])
+
     cameras = []
-    for item in items:
+    for row in parser.rows[1:]:  # skip header
+        try:
+            lon = float(row[4])
+            lat = float(row[5])
+        except (ValueError, IndexError):
+            continue
+        if not (min_x <= lon <= max_x and min_y <= lat <= max_y):
+            continue
         cameras.append({
-            "external_id": str(item.get("cctvId", "")),
+            "external_id": row[1],
             "source": "utic",
-            "name": item.get("cctvName", ""),
-            "latitude": float(item.get("coordY", 0)),
-            "longitude": float(item.get("coordX", 0)),
-            "road_name": item.get("cctvName", ""),
-            "stream_url": item.get("cctvurl"),
+            "name": row[2],
+            "latitude": lat,
+            "longitude": lon,
+            "road_name": row[2],
+            "stream_url": None,
             "snapshot_url": None,
         })
-    logger.info("UTIC: fetched %d cameras in region", len(cameras))
+
+    logger.info("UTIC: parsed %d cameras in region from HTML file", len(cameras))
+
+    # Resolve HLS stream URLs via UTIC internal APIs
+    if cameras:
+        await _resolve_utic_stream_urls(cameras)
+
     return cameras
+
+
+async def _resolve_utic_stream_url_single(
+    client: httpx.AsyncClient,
+    cam: dict,
+    api_key: str,
+    headers: dict,
+    sem: asyncio.Semaphore,
+) -> None:
+    """Resolve the HLS stream URL for a single UTIC camera.
+
+    1. Call getCctvInfoById.do to get connection params (KIND, ID, CCTVIP, CH, etc.)
+    2. Call openDataCctvStream.jsp with those params
+    3. Extract the HLS URL from the <source> tag in the response
+    """
+    async with sem:
+        cctvid = cam["external_id"]
+        try:
+            r = await client.get(
+                "http://www.utic.go.kr/map/getCctvInfoById.do",
+                params={"cctvId": cctvid},
+                headers=headers,
+            )
+            r.raise_for_status()
+            info = r.json()
+        except Exception:
+            logger.debug("getCctvInfoById failed for %s", cctvid)
+            return
+
+        if info.get("code") == "9999" or info.get("MOVIE") != "Y":
+            return
+
+        # Build the JSP URL with full connection params
+        params = {
+            "key": api_key,
+            "cctvid": info.get("CCTVID", cctvid),
+            "cctvName": info.get("CCTVNAME", ""),
+            "kind": info.get("KIND", ""),
+            "cctvip": info.get("CCTVIP") or "undefined",
+            "cctvch": info.get("CH") or "undefined",
+            "id": info.get("ID") or "undefined",
+            "cctvpasswd": info.get("PASSWD") or "undefined",
+            "cctvport": "undefined",
+        }
+        try:
+            r2 = await client.get(
+                "http://www.utic.go.kr/jsp/map/openDataCctvStream.jsp",
+                params=params,
+            )
+            r2.raise_for_status()
+        except Exception:
+            logger.debug("openDataCctvStream.jsp failed for %s", cctvid)
+            return
+
+        match = re.search(r'<source[^>]+src=["\']([^"\']+\.m3u8[^"\']*)', r2.text)
+        if match:
+            cam["stream_url"] = match.group(1)
+            logger.debug("Resolved stream URL for %s: %s", cctvid, cam["stream_url"])
+
+
+async def _resolve_utic_stream_urls(cameras: list[dict]) -> None:
+    """Resolve HLS stream URLs for all UTIC cameras in batch."""
+    api_key = settings.utic_api_key
+    if not api_key:
+        logger.warning("UTIC API key not set — skipping stream URL resolution")
+        return
+
+    sem = asyncio.Semaphore(5)
+    headers = {
+        "Referer": "http://www.utic.go.kr/map/map.do",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+        # Get session cookie
+        await client.get("http://www.utic.go.kr/map/map.do")
+
+        tasks = [
+            _resolve_utic_stream_url_single(client, cam, api_key, headers, sem)
+            for cam in cameras
+        ]
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    resolved = sum(1 for c in cameras if c["stream_url"])
+    logger.info("UTIC: resolved stream URLs for %d/%d cameras", resolved, len(cameras))
 
 
 # ---------------------------------------------------------------------------
 # DB 저장 + 경로 매핑
 # ---------------------------------------------------------------------------
-async def save_and_map(radius_m: float = 500.0) -> None:
+async def save_and_map(radius_m: float = 25.0) -> None:
     engine = create_async_engine(settings.database_url, echo=False)
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    # Fetch cameras from APIs
-    its_cameras, utic_cameras = await asyncio.gather(
-        fetch_its_cameras(),
-        fetch_utic_cameras(),
-    )
+    # Fetch cameras from APIs (continue even if one source fails)
+    its_cameras: list[dict] = []
+    utic_cameras: list[dict] = []
+    try:
+        its_cameras = await fetch_its_cameras()
+    except Exception:
+        logger.exception("Failed to fetch ITS cameras — skipping")
+    try:
+        utic_cameras = await fetch_utic_cameras()
+    except Exception:
+        logger.exception("Failed to fetch UTIC cameras — skipping")
     all_raw = its_cameras + utic_cameras
     logger.info("Total cameras fetched: %d", len(all_raw))
 
@@ -215,7 +406,10 @@ async def save_and_map(radius_m: float = 500.0) -> None:
             camera_id_map[ext_id] = cam.id
 
         await session.commit()
-        logger.info("Cameras in DB: %d", len(camera_id_map))
+
+        result = await session.execute(select(Camera))
+        all_cameras = result.scalars().all()
+        logger.info("Cameras in DB: %d", len(all_cameras))
 
         # Load all routes
         result = await session.execute(select(ShuttleRoute))
@@ -242,18 +436,22 @@ async def save_and_map(radius_m: float = 500.0) -> None:
             total_time_sec = 48 * 60
 
             # Find cameras near this route
-            nearby: list[tuple[int, float]] = []  # (camera_id, cumulative_distance)
-            for ext_id, cam_id in camera_id_map.items():
-                cam = await session.get(Camera, cam_id)
-                if cam is None:
-                    continue
+            nearby: list[dict] = []
+            for cam in all_cameras:
                 dist = _min_distance_to_polyline(cam.latitude, cam.longitude, waypoints)
                 if dist <= radius_m:
                     cum_dist = _project_on_polyline(cam.latitude, cam.longitude, waypoints)
-                    nearby.append((cam_id, cum_dist))
+                    nearby.append({
+                        "camera_id": cam.id,
+                        "cum_dist": cum_dist,
+                        "latitude": cam.latitude,
+                        "longitude": cam.longitude,
+                        "source": cam.source,
+                        "stream_url": cam.stream_url,
+                    })
 
-            # Sort by cumulative distance & insert mappings
-            nearby.sort(key=lambda x: x[1])
+            raw_count = len(nearby)
+            nearby = _dedupe_nearby_cameras(nearby)
 
             # Clear old mappings for this route
             await session.execute(
@@ -262,7 +460,9 @@ async def save_and_map(radius_m: float = 500.0) -> None:
                 )
             )
 
-            for seq, (cam_id, cum_dist) in enumerate(nearby, start=1):
+            for seq, candidate in enumerate(nearby, start=1):
+                cam_id = candidate["camera_id"]
+                cum_dist = candidate["cum_dist"]
                 expected_sec = (cum_dist / route_length * total_time_sec) if route_length > 0 else 0
                 session.add(
                     RouteCameraMapping(
@@ -275,10 +475,11 @@ async def save_and_map(radius_m: float = 500.0) -> None:
                 total_mappings += 1
 
             logger.info(
-                "Route '%s': %d cameras within %dm",
+                "Route '%s': %d cameras within %dm (%d overlapping removed)",
                 route.name,
                 len(nearby),
                 int(radius_m),
+                raw_count - len(nearby),
             )
 
         await session.commit()
@@ -289,7 +490,7 @@ async def save_and_map(radius_m: float = 500.0) -> None:
 
 
 if __name__ == "__main__":
-    radius = 500.0
+    radius = 25.0
     for i, arg in enumerate(sys.argv):
         if arg == "--radius" and i + 1 < len(sys.argv):
             radius = float(sys.argv[i + 1])

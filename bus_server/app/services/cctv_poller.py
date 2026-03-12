@@ -55,9 +55,9 @@ async def fetch_its_snapshot(camera_external_id: str, *, client: httpx.AsyncClie
 
 async def fetch_utic_snapshot(camera_external_id: str, *, client: httpx.AsyncClient | None = None) -> bytes | None:
     """Fetch a JPEG snapshot from UTIC CCTV API."""
-    url = f"{settings.utic_base_url}/gif/certi/cctvImageGif"
+    url = f"{settings.utic_base_url}/guide/cctvOpenData.do"
     params = {
-        "apiKey": settings.utic_api_key,
+        "KEY": settings.utic_api_key,
         "cctvId": camera_external_id,
         "getType": "json",
     }
